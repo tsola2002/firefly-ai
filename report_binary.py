@@ -36,7 +36,7 @@ MAX_BATCHES = 10
 # DATE TO ANALYZE
 # ------------------------------------------------------------
 # DATE FORMAT: YYYY-MM-DD
-REPORT_DATE = "2026-10-16"
+REPORT_DATE = "2026-10-29"
 
 # Nigeria / West Africa
 # UTC + 1
