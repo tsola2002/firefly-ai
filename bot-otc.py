@@ -1,9 +1,11 @@
+
 import os
 import sys
 import time
 import logging
 import threading
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import requests
 from dotenv import load_dotenv
@@ -18,30 +20,22 @@ import iqoptionapi.stable_api as stable_api
 
 load_dotenv()
 
-
 IQ_EMAIL = os.getenv("IQ_EMAIL")
 IQ_PASSWORD = os.getenv("IQ_PASSWORD")
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
-
 TIMEFRAME = 60
 CANDLE_COUNT = 15
-
 POLL_INTERVAL = 15
 
-ASSET_REFRESH_TIMEOUT = 15
-
 RECONNECT_DELAY = 5
+MAPPING_REFRESH_INTERVAL = 300
 
-MIN_STREAK = 7
+TIMEZONE = ZoneInfo("Africa/Lagos")
 
-
-# ============================================================
-# OTC PAIRS
-# ============================================================
-
+# OTC PAIRS FROM bot-otc.py
 OTC_PAIRS = [
     "USDJPY-OTC",
     "AUDUSD-OTC",
@@ -53,26 +47,20 @@ OTC_PAIRS = [
     "CADJPY-OTC",
 ]
 
+# Prevent duplicate notifications
+sent_signals = set()
 
-# ============================================================
-# VALIDATION
-# ============================================================
+# Dynamic OTC mappings
+OTC_ACTIVE_IDS = {}
 
-if not IQ_EMAIL:
-    print("ERROR: IQ_EMAIL is missing from .env")
-    sys.exit(1)
+# Thread synchronization
+mapping_lock = threading.Lock()
 
-if not IQ_PASSWORD:
-    print("ERROR: IQ_PASSWORD is missing from .env")
-    sys.exit(1)
+# Connection state
+iq = None
+connected = False
 
-if not TELEGRAM_BOT_TOKEN:
-    print("ERROR: TELEGRAM_BOT_TOKEN is missing from .env")
-    sys.exit(1)
-
-if not TELEGRAM_CHAT_ID:
-    print("ERROR: TELEGRAM_CHAT_ID is missing from .env")
-    sys.exit(1)
+last_mapping_refresh = 0
 
 
 # ============================================================
@@ -82,956 +70,806 @@ if not TELEGRAM_CHAT_ID:
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S",
+    handlers=[
+        logging.StreamHandler(sys.stdout),
+        logging.FileHandler(
+            "firefly_otc_zigzag_scanner.log",
+            encoding="utf-8"
+        )
+    ]
 )
 
-logger = logging.getLogger("OTC-BOT")
+logger = logging.getLogger("OTC-ZIGZAG")
 
 
 # ============================================================
-# GLOBAL STATE
+# GENERAL HELPERS
 # ============================================================
 
-API = None
+def normalize_pair(pair):
+    """
+    Normalize currency pair names for comparison.
+    """
 
-# Stores the last candle that generated a signal for each pair.
-LAST_SIGNAL_CANDLE = {}
+    return (
+        str(pair)
+        .upper()
+        .replace("_", "-")
+        .replace(" ", "")
+    )
 
-# Prevents multiple threads from refreshing asset mappings.
-ASSET_LOCK = threading.Lock()
 
+def get_wat_time(timestamp=None):
+    """
+    Convert Unix timestamp to Nigerian time.
+    """
 
-# ============================================================
-# TELEGRAM
-# ============================================================
+    if timestamp is None:
+        timestamp = time.time()
+
+    return datetime.fromtimestamp(
+        timestamp,
+        tz=TIMEZONE
+    ).strftime("%Y-%m-%d %H:%M:%S WAT")
+
 
 def send_telegram(message):
     """
-    Send a Telegram message.
-
-    Returns:
-        True  -> successful
-        False -> failed
+    Send a Telegram notification.
     """
 
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        logger.warning(
+            "Telegram credentials missing. "
+            "Printing signal locally instead."
+        )
+        print(message)
+        return False
+
     url = (
-        f"https://api.telegram.org/bot"
-        f"{TELEGRAM_BOT_TOKEN}/sendMessage"
+        f"https://api.telegram.org/"
+        f"bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     )
 
     payload = {
         "chat_id": TELEGRAM_CHAT_ID,
         "text": message,
-        "parse_mode": "HTML",
+        "parse_mode": "HTML"
     }
 
     try:
         response = requests.post(
             url,
             json=payload,
-            timeout=10,
+            timeout=15
         )
 
-        if response.ok:
-            logger.info("Telegram signal sent.")
+        response.raise_for_status()
+
+        result = response.json()
+
+        if result.get("ok"):
+            logger.info("Telegram notification sent.")
             return True
 
-        logger.error(
-            "Telegram error: %s",
-            response.text,
-        )
+        logger.error("Telegram error: %s", result)
 
     except requests.RequestException as exc:
-        logger.error(
-            "Telegram request failed: %s",
-            exc,
-        )
+        logger.error("Telegram request failed: %s", exc)
 
     return False
 
 
 # ============================================================
-# TIME FORMATTING
-# ============================================================
-
-def format_time(timestamp):
-    """
-    Windows-safe time formatting.
-    """
-
-    return datetime.fromtimestamp(timestamp).strftime(
-        "%I:%M %p"
-    ).lstrip("0")
-
-
-# ============================================================
-# SERVER TIME
-# ============================================================
-
-def get_server_time():
-    """
-    Attempt to use IQ Option's server timestamp.
-
-    Falls back to local Unix time if unavailable.
-    """
-
-    try:
-        server_timestamp = API.api.timesync.server_timestamp
-
-        if server_timestamp:
-            return float(server_timestamp)
-
-    except Exception:
-        pass
-
-    return time.time()
-
-
-# ============================================================
-# CONNECTION
+# IQ OPTION CONNECTION
 # ============================================================
 
 def connect_iq_option():
     """
-    Establish the IQ Option connection.
+    Establish IQ Option connection.
     """
 
-    global API
+    global iq, connected
+
+    if not IQ_EMAIL or not IQ_PASSWORD:
+        logger.error(
+            "IQ_EMAIL or IQ_PASSWORD missing in .env"
+        )
+        return False
+
+    try:
+        logger.info("Connecting to IQ Option...")
+
+        iq = IQ_Option(
+            IQ_EMAIL,
+            IQ_PASSWORD
+        )
+
+        check, reason = iq.connect()
+
+        if check:
+            connected = True
+
+            logger.info(
+                "Successfully connected to IQ Option."
+            )
+
+            return True
+
+        connected = False
+
+        logger.error(
+            "IQ Option connection failed: %s",
+            reason
+        )
+
+        return False
+
+    except Exception as exc:
+        connected = False
+
+        logger.exception(
+            "Connection exception: %s",
+            exc
+        )
+
+        return False
+
+
+def ensure_connection():
+    """
+    Maintain an active IQ Option connection.
+    """
+
+    global connected
+
+    try:
+        if iq is not None and iq.check_connect():
+            connected = True
+            return True
+
+    except Exception:
+        pass
+
+    connected = False
+
+    logger.warning(
+        "IQ Option connection lost. Reconnecting..."
+    )
 
     while True:
 
-        try:
+        if connect_iq_option():
 
-            logger.info("=" * 65)
-            logger.info("CONNECTING TO IQ OPTION")
-            logger.info("=" * 65)
-
-            API = IQ_Option(
-                IQ_EMAIL,
-                IQ_PASSWORD,
+            logger.info(
+                "Connection restored. Refreshing OTC mappings."
             )
 
-            check, reason = API.connect()
-
-            if check:
-
-                logger.info(
-                    "IQ Option connection successful."
-                )
-
-                try:
-                    API.change_balance("PRACTICE")
-
-                    balance = API.get_balance()
-
-                    logger.info(
-                        "Practice balance: $%.2f",
-                        balance,
-                    )
-
-                except Exception as exc:
-
-                    logger.warning(
-                        "Could not retrieve practice balance: %s",
-                        exc,
-                    )
-
+            if refresh_otc_mappings():
                 return True
 
-            logger.error(
-                "IQ Option connection failed: %s",
-                reason,
+            logger.warning(
+                "Connected, but OTC mapping refresh failed."
             )
-
-        except Exception as exc:
-
-            logger.exception(
-                "Connection exception: %s",
-                exc,
-            )
-
-        logger.info(
-            "Retrying connection in %s seconds...",
-            RECONNECT_DELAY,
-        )
 
         time.sleep(RECONNECT_DELAY)
 
 
 # ============================================================
-# CONNECTION CHECK
+# DYNAMIC ACTIVE ID DISCOVERY
 # ============================================================
 
-def connection_alive():
+def extract_active_mappings(data):
     """
-    Check whether the websocket connection appears alive.
+    Extract active ID -> active name mappings from
+    api_option_init_all() Binary and Turbo structures.
+
+    Supports different nested response structures.
     """
+
+    mappings = {}
+
+    def walk(node):
+
+        if isinstance(node, dict):
+
+            # Common structure:
+            # {"id": 1, "name": "EURUSD-OTC"}
+
+            name = (
+                node.get("name")
+                or node.get("underlying")
+                or node.get("active_name")
+            )
+
+            active_id = (
+                node.get("active_id")
+                or node.get("activeId")
+                or node.get("id")
+            )
+
+            if name is not None and active_id is not None:
+
+                try:
+                    mappings[int(active_id)] = str(name)
+                except (ValueError, TypeError):
+                    pass
+
+            # Another common structure:
+            # {"1": {"name": "EURUSD-OTC"}}
+
+            for key, value in node.items():
+
+                if isinstance(value, dict):
+
+                    if str(key).isdigit():
+
+                        nested_name = (
+                            value.get("name")
+                            or value.get("underlying")
+                            or value.get("active_name")
+                        )
+
+                        if nested_name:
+                            mappings[int(key)] = str(nested_name)
+
+                    walk(value)
+
+                elif isinstance(value, list):
+
+                    for item in value:
+                        walk(item)
+
+    walk(data)
+
+    return mappings
+
+
+def refresh_otc_mappings():
+    """
+    Refresh Binary and Turbo OTC active IDs using
+    api_option_init_all().
+
+    Updates stable_api.OP_code.ACTIVES.
+    """
+
+    global OTC_ACTIVE_IDS
+    global last_mapping_refresh
+
+    if iq is None:
+        return False
 
     try:
-        return API.check_connect()
-
-    except Exception:
-        return False
-
-
-# ============================================================
-# DYNAMIC OTC ASSET MAPPING
-# ============================================================
-
-def refresh_otc_asset_mappings():
-    """
-    Dynamically obtain the current IQ Option binary/turbo
-    asset IDs.
-
-    IMPORTANT:
-        This deliberately does NOT call:
-
-            API.update_ACTIVES_OPCODE()
-            API.get_all_open_time()
-
-        Those functions perform additional network requests
-        that are unnecessary for our candle scanner.
-
-    Instead, we directly request:
-
-        api_option_init_all
-
-    and extract the binary/turbo asset IDs.
-    """
-
-    global API
-
-    with ASSET_LOCK:
-
-        logger.info("=" * 65)
-        logger.info("REFRESHING OTC ASSET MAPPINGS")
-        logger.info("=" * 65)
-
-        missing_before = [
-            pair
-            for pair in OTC_PAIRS
-            if stable_api.OP_code.ACTIVES.get(pair) is None
-        ]
-
-        if not missing_before:
-
-            logger.info(
-                "All OTC asset IDs are already available."
-            )
-
-            return True
 
         logger.info(
-            "Missing OTC mappings: %s",
-            ", ".join(missing_before),
+            "Refreshing Binary and Turbo OTC active mappings..."
         )
 
-        try:
+        init_data = iq.api_option_init_all()
 
-            # Clear the previous result.
-            API.api.api_option_init_all_result = None
-
-            start_time = time.time()
-
-            logger.info(
-                "Requesting binary/turbo initialization data..."
+        if not isinstance(init_data, dict):
+            logger.error(
+                "api_option_init_all returned an invalid response."
             )
-
-            # Direct websocket request.
-            API.api.get_api_option_init_all()
-
-            # Bounded wait.
-            while (
-                API.api.api_option_init_all_result is None
-                and time.time() - start_time
-                < ASSET_REFRESH_TIMEOUT
-            ):
-
-                time.sleep(0.1)
-
-            result = API.api.api_option_init_all_result
-
-            elapsed = time.time() - start_time
-
-            if result is None:
-
-                logger.error(
-                    "Asset initialization timed out after %.1f seconds.",
-                    elapsed,
-                )
-
-                return False
-
-            logger.info(
-                "Asset initialization received in %.2f seconds.",
-                elapsed,
-            )
-
-            if not result.get("isSuccessful"):
-
-                logger.error(
-                    "IQ Option returned unsuccessful asset initialization."
-                )
-
-                return False
-
-            result_data = result.get("result", {})
-
-            found = {}
-
-            # ------------------------------------------------
-            # BINARY + TURBO
-            # ------------------------------------------------
-
-            for market_type in ("binary", "turbo"):
-
-                market_data = result_data.get(
-                    market_type,
-                    {},
-                )
-
-                actives = market_data.get(
-                    "actives",
-                    {},
-                )
-
-                for active_id, active_data in actives.items():
-
-                    try:
-
-                        raw_name = active_data.get(
-                            "name",
-                            "",
-                        )
-
-                        if "." in raw_name:
-
-                            asset_name = raw_name.split(
-                                ".",
-                                1,
-                            )[1]
-
-                        else:
-
-                            asset_name = raw_name
-
-                        if asset_name in OTC_PAIRS:
-
-                            numeric_id = int(active_id)
-
-                            # Update the exact dictionary used by
-                            # stable_api.get_candles().
-                            stable_api.OP_code.ACTIVES[
-                                asset_name
-                            ] = numeric_id
-
-                            found[asset_name] = numeric_id
-
-                    except Exception as exc:
-
-                        logger.debug(
-                            "Could not process active %s: %s",
-                            active_id,
-                            exc,
-                        )
-
-            # ------------------------------------------------
-            # RESULTS
-            # ------------------------------------------------
-
-            logger.info("")
-            logger.info("CURRENT OTC ASSET MAPPINGS")
-            logger.info("-" * 65)
-
-            all_found = True
-
-            for pair in OTC_PAIRS:
-
-                active_id = stable_api.OP_code.ACTIVES.get(
-                    pair
-                )
-
-                if active_id is not None:
-
-                    logger.info(
-                        "  %-15s -> %s",
-                        pair,
-                        active_id,
-                    )
-
-                else:
-
-                    logger.error(
-                        "  %-15s -> NOT FOUND",
-                        pair,
-                    )
-
-                    all_found = False
-
-            logger.info("-" * 65)
-
-            if all_found:
-
-                logger.info(
-                    "All 8 OTC pairs successfully mapped."
-                )
-
-            else:
-
-                logger.warning(
-                    "One or more OTC pairs were not returned "
-                    "by IQ Option."
-                )
-
-            return all_found
-
-        except Exception as exc:
-
-            logger.exception(
-                "OTC asset refresh failed: %s",
-                exc,
-            )
-
             return False
 
+        discovered = {}
 
-# ============================================================
-# VERIFY REQUIRED ASSETS
-# ============================================================
+        # Only inspect Binary and Turbo instruments.
+        for option_type in ("binary", "turbo"):
 
-def verify_required_assets():
-    """
-    Make sure all 8 requested OTC assets exist in the
-    runtime ACTIVES dictionary.
-    """
+            section = init_data.get(option_type)
 
-    logger.info("")
-    logger.info("VERIFYING REQUIRED OTC ASSETS")
-    logger.info("-" * 65)
+            if not section:
+                logger.warning(
+                    "No %s instruments found in initialization data.",
+                    option_type
+                )
+                continue
 
-    missing = []
-
-    for pair in OTC_PAIRS:
-
-        active_id = stable_api.OP_code.ACTIVES.get(
-            pair
-        )
-
-        if active_id is None:
-
-            logger.error(
-                "MISSING: %s",
-                pair,
+            section_mappings = extract_active_mappings(
+                section
             )
 
-            missing.append(pair)
-
-        else:
+            discovered.update(section_mappings)
 
             logger.info(
-                "READY:   %-15s -> %s",
-                pair,
-                active_id,
+                "%s mappings discovered: %d",
+                option_type.upper(),
+                len(section_mappings)
             )
 
-    logger.info("-" * 65)
+        # Supplement with the existing OP_code mapping
+        # where available, but never use it as the
+        # source of OTC availability.
 
-    if missing:
+        existing = getattr(
+            stable_api.OP_code,
+            "ACTIVES",
+            {}
+        )
 
-        logger.error(
-            "Missing assets: %s",
-            ", ".join(missing),
+        if isinstance(existing, dict):
+
+            for active_id, name in existing.items():
+
+                try:
+                    discovered.setdefault(
+                        int(active_id),
+                        str(name)
+                    )
+                except (ValueError, TypeError):
+                    continue
+
+        new_otc_ids = {}
+
+        wanted_pairs = {
+            normalize_pair(pair)
+            for pair in OTC_PAIRS
+        }
+
+        for active_id, name in discovered.items():
+
+            normalized_name = normalize_pair(name)
+
+            if normalized_name in wanted_pairs:
+
+                new_otc_ids[normalized_name] = int(
+                    active_id
+                )
+
+                # Maintain the library's global mapping.
+                stable_api.OP_code.ACTIVES[int(active_id)] = name
+
+        missing = wanted_pairs - set(new_otc_ids.keys())
+
+        with mapping_lock:
+
+            OTC_ACTIVE_IDS = new_otc_ids.copy()
+
+        last_mapping_refresh = time.time()
+
+        logger.info(
+            "OTC active mappings refreshed: %d/%d",
+            len(OTC_ACTIVE_IDS),
+            len(OTC_PAIRS)
+        )
+
+        for pair, active_id in sorted(
+            OTC_ACTIVE_IDS.items()
+        ):
+
+            logger.info(
+                "Mapped %-12s -> Active ID: %s",
+                pair,
+                active_id
+            )
+
+        if missing:
+
+            logger.warning(
+                "OTC pairs not currently mapped: %s",
+                ", ".join(sorted(missing))
+            )
+
+        return bool(OTC_ACTIVE_IDS)
+
+    except Exception as exc:
+
+        logger.exception(
+            "Failed to refresh OTC mappings: %s",
+            exc
         )
 
         return False
 
-    logger.info(
-        "All 8 OTC pairs are ready."
-    )
 
-    return True
+def get_active_id(pair):
+    """
+    Retrieve the active ID for an OTC pair.
+    """
+
+    normalized = normalize_pair(pair)
+
+    with mapping_lock:
+
+        return OTC_ACTIVE_IDS.get(normalized)
 
 
 # ============================================================
-# GET COMPLETED CANDLES
+# CANDLE RETRIEVAL
 # ============================================================
 
 def get_completed_candles(pair):
     """
-    Retrieve 15 one-minute candles and remove the currently
-    forming candle.
+    Retrieve completed one-minute candles.
 
-    Returns:
-        list of completed candles
+    Excludes candles whose closing timestamp is
+    still in the future.
     """
+
+    active_id = get_active_id(pair)
+
+    if active_id is None:
+        logger.debug(
+            "No active ID available for %s",
+            pair
+        )
+        return None
 
     try:
 
-        if stable_api.OP_code.ACTIVES.get(pair) is None:
-
-            logger.warning(
-                "%s has no active ID.",
-                pair,
-            )
-
-            return []
-
-        end_time = get_server_time()
-
-        candles = API.get_candles(
-            pair,
+        candles = iq.get_candles(
+            active_id,
             TIMEFRAME,
             CANDLE_COUNT,
-            end_time,
+            time.time()
         )
 
         if not candles:
+            return None
 
-            return []
+        now = time.time()
 
         completed = []
 
         for candle in candles:
 
-            candle_from = float(
-                candle.get("from", 0)
-            )
+            candle_end = candle.get("to")
 
-            candle_to = float(
-                candle.get(
-                    "to",
-                    candle_from + TIMEFRAME,
-                )
-            )
+            if candle_end is None:
+                continue
 
-            # A candle is completed only when its ending
-            # timestamp has passed.
-            if candle_to <= end_time:
-
+            # Only accept candles that have closed.
+            if candle_end <= now:
                 completed.append(candle)
 
         completed.sort(
-            key=lambda x: float(x["from"])
+            key=lambda candle: candle["from"]
         )
 
-        return completed[-CANDLE_COUNT:]
+        return completed
 
     except Exception as exc:
 
         logger.error(
-            "%s candle error: %s",
+            "Candle retrieval failed for %s: %s",
             pair,
-            exc,
+            exc
         )
 
-        return []
+        return None
 
 
 # ============================================================
-# CANDLE COLOR
+# CANDLE COLOR DETECTION
 # ============================================================
 
-def candle_color(candle):
+def get_candle_color(candle):
     """
-    Determine candle direction.
-
-    Returns:
-        GREEN
-        RED
-        DOJI
+    Determine whether a candle is GREEN, RED or DOJI.
     """
 
-    open_price = float(
-        candle["open"]
-    )
+    open_price = candle.get("open")
+    close_price = candle.get("close")
 
-    close_price = float(
-        candle["close"]
-    )
+    if open_price is None or close_price is None:
+        return None
 
     if close_price > open_price:
-
         return "GREEN"
 
     if close_price < open_price:
-
         return "RED"
 
     return "DOJI"
 
 
 # ============================================================
-# STREAK ANALYSIS
+# ZIGZAG STRATEGY
 # ============================================================
 
-def analyze_streak(candles):
+def detect_zigzag_pattern(candles):
     """
-    Analyze the most recent completed candles.
+    Detect the seven-candle zigzag strategy.
 
-    Returns:
+    CALL:
+    RED -> GREEN -> RED -> GREEN -> RED -> GREEN -> GREEN
 
-        color
-        streak_count
-        last_candle
+    PUT:
+    GREEN -> RED -> GREEN -> RED -> GREEN -> RED -> RED
 
-    A DOJI breaks the streak.
+    The first six candles must alternate.
+    The seventh candle must confirm the sixth candle.
     """
 
-    if not candles:
+    if not candles or len(candles) < 7:
+        return None
 
-        return None, 0, None
+    last_seven = candles[-7:]
 
-    last_candle = candles[-1]
+    colors = [
+        get_candle_color(candle)
+        for candle in last_seven
+    ]
 
-    last_color = candle_color(
-        last_candle
-    )
+    # Ignore incomplete or doji sequences.
+    if any(color not in ("RED", "GREEN") for color in colors):
+        return None
 
-    if last_color == "DOJI":
+    first_six = colors[:6]
 
-        return "DOJI", 0, last_candle
+    # Verify strict alternation across the first six candles.
+    for index in range(5):
 
-    streak = 0
+        if first_six[index] == first_six[index + 1]:
+            return None
 
-    for candle in reversed(candles):
+    # Seventh candle must confirm the sixth candle.
+    if colors[6] != colors[5]:
+        return None
 
-        color = candle_color(candle)
+    # CALL pattern:
+    # R G R G R G G
 
-        if color != last_color:
+    if colors == [
+        "RED",
+        "GREEN",
+        "RED",
+        "GREEN",
+        "RED",
+        "GREEN",
+        "GREEN"
+    ]:
 
-            break
+        return {
+            "direction": "CALL",
+            "option": "HIGHER",
+            "pattern": colors,
+            "confirmation_candle": last_seven[-1]
+        }
 
-        streak += 1
+    # PUT pattern:
+    # G R G R G R R
 
-    return (
-        last_color,
-        streak,
-        last_candle,
-    )
+    if colors == [
+        "GREEN",
+        "RED",
+        "GREEN",
+        "RED",
+        "GREEN",
+        "RED",
+        "RED"
+    ]:
+
+        return {
+            "direction": "PUT",
+            "option": "LOWER",
+            "pattern": colors,
+            "confirmation_candle": last_seven[-1]
+        }
+
+    return None
 
 
 # ============================================================
-# BUILD SIGNAL
+# SIGNAL GENERATION
 # ============================================================
 
-def build_signal(
-    pair,
-    color,
-    streak,
-    candle,
-):
+def generate_signal(pair, result):
     """
-    Build the Telegram reversal signal.
+    Build a formatted trading signal.
     """
 
-    candle_time = float(
-        candle["from"]
+    direction = result["direction"]
+    option = result["option"]
+
+    confirmation = result["confirmation_candle"]
+
+    candle_timestamp = confirmation.get("from")
+
+    signal_time = get_wat_time(
+        candle_timestamp
     )
 
-    entry_time = candle_time + TIMEFRAME
+    signal_key = (
+        normalize_pair(pair),
+        direction,
+        candle_timestamp
+    )
 
-    if color == "GREEN":
+    if signal_key in sent_signals:
+        return
 
-        prediction = "REVERSAL DOWN 🟥"
-        direction = "SELL / LOWER 🟥"
+    sent_signals.add(signal_key)
 
-    else:
-
-        prediction = "REVERSAL UP 🟩"
-        direction = "BUY / HIGHER 🟩"
-
-    level_1 = entry_time + 60
-    level_2 = entry_time + 120
-    level_3 = entry_time + 180
+    pattern = " → ".join(
+        result["pattern"]
+    )
 
     message = (
-        "🚨 <b>OTC REVERSAL SIGNAL</b>\n"
-        "\n"
-        f"📊 <b>Pair:</b> {pair}\n"
-        f"⏱ <b>Timeframe:</b> 1 Minute\n"
-        f"🔥 <b>Streak:</b> {streak} {color} candles\n"
-        f"🔄 <b>Prediction:</b> {prediction}\n"
-        f"🎯 <b>Direction:</b> {direction}\n"
-        "\n"
-        f"🕐 <b>Entry:</b> {format_time(entry_time)}\n"
-        "\n"
-        "💰 <b>Martingale Schedule</b>\n"
-        f"Level 1: {format_time(level_1)}\n"
-        f"Level 2: {format_time(level_2)}\n"
-        f"Level 3: {format_time(level_3)}\n"
-        "\n"
-        f"🕯 <b>Signal candle:</b> "
-        f"{format_time(candle_time)}\n"
+        "🔥 <b>FIREFLY OTC ZIGZAG SIGNAL</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n\n"
+        f"💱 <b>PAIR:</b> {pair}\n"
+        f"📊 <b>DIRECTION:</b> {direction}\n"
+        f"🎯 <b>OPTION:</b> {option}\n"
+        f"⏱ <b>TIMEFRAME:</b> 1 MINUTE\n"
+        f"🕒 <b>CONFIRMATION:</b> {signal_time}\n\n"
+        f"📈 <b>PATTERN:</b>\n"
+        f"{pattern}\n\n"
+        "✅ <b>SEVENTH CANDLE CONFIRMED</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "⚠️ Signal only. No automatic trade execution."
     )
 
-    return message
+    logger.info(
+        "SIGNAL DETECTED | %s | %s | %s",
+        pair,
+        direction,
+        signal_time
+    )
+
+    print("\n" + "=" * 60)
+    print(message.replace("<b>", "").replace("</b>", ""))
+    print("=" * 60 + "\n")
+
+    send_telegram(message)
 
 
 # ============================================================
-# PROCESS ONE PAIR
+# PAIR SCANNER
 # ============================================================
 
-def process_pair(pair):
+def scan_pair(pair):
     """
-    Analyze one OTC pair.
+    Scan one OTC currency pair.
     """
 
-    try:
+    candles = get_completed_candles(pair)
 
-        candles = get_completed_candles(
-            pair
-        )
+    if candles is None or len(candles) < 7:
+        return
 
-        if len(candles) < MIN_STREAK:
+    result = detect_zigzag_pattern(candles)
 
-            return
+    if result:
 
-        color, streak, last_candle = analyze_streak(
-            candles
-        )
-
-        if color not in ("GREEN", "RED"):
-
-            return
-
-        logger.info(
-            "%-15s | %s streak = %d",
+        generate_signal(
             pair,
-            color,
-            streak,
+            result
         )
 
-        # We trigger specifically when the streak reaches
-        # seven candles.
-        if streak != MIN_STREAK:
 
+def scan_all_otc_pairs():
+    """
+    Scan all configured OTC pairs.
+    """
+
+    with mapping_lock:
+
+        available_pairs = [
+            pair for pair in OTC_PAIRS
+            if normalize_pair(pair) in OTC_ACTIVE_IDS
+        ]
+
+    if not available_pairs:
+
+        logger.warning(
+            "No OTC pairs currently mapped."
+        )
+
+        return
+
+    for pair in available_pairs:
+
+        if not ensure_connection():
             return
 
-        candle_id = int(
-            float(last_candle["from"])
-        )
+        try:
 
-        # Prevent duplicate alerts.
-        if LAST_SIGNAL_CANDLE.get(pair) == candle_id:
+            scan_pair(pair)
 
-            return
+        except Exception as exc:
 
-        message = build_signal(
-            pair,
-            color,
-            streak,
-            last_candle,
-        )
-
-        sent = send_telegram(
-            message
-        )
-
-        if sent:
-
-            LAST_SIGNAL_CANDLE[pair] = candle_id
-
-            logger.info(
-                "SIGNAL GENERATED: %s",
+            logger.exception(
+                "Error scanning %s: %s",
                 pair,
+                exc
             )
 
-    except Exception as exc:
-
-        logger.exception(
-            "Error processing %s: %s",
-            pair,
-            exc,
-        )
-
 
 # ============================================================
-# SCAN ALL PAIRS
+# MAIN SCANNER LOOP
 # ============================================================
 
-def scan_all_pairs():
+def start_scanner():
     """
-    Sequentially scan all 8 OTC pairs.
-
-    Sequential scanning is intentional because it avoids
-    sending 8 simultaneous websocket candle requests through
-    this older iqoptionapi implementation.
+    Start the continuous OTC zigzag scanner.
     """
 
-    for pair in OTC_PAIRS:
+    global last_mapping_refresh
 
-        process_pair(pair)
+    logger.info("=" * 60)
+    logger.info("FIREFLY OTC ZIGZAG SCANNER")
+    logger.info("=" * 60)
 
-
-# ============================================================
-# MAIN BOT LOOP
-# ============================================================
-
-def run_bot():
-
-    global API
-
-    logger.info("")
-    logger.info("=" * 65)
-    logger.info("IQ OPTION OTC REVERSAL SCANNER")
-    logger.info("=" * 65)
     logger.info(
-        "Pairs: %d",
-        len(OTC_PAIRS),
+        "Configured OTC pairs: %d",
+        len(OTC_PAIRS)
     )
+
     logger.info(
-        "Timeframe: 1 minute"
+        "Timeframe: %d seconds",
+        TIMEFRAME
     )
+
     logger.info(
-        "Candles: %d",
-        CANDLE_COUNT,
+        "Candle count: %d",
+        CANDLE_COUNT
     )
-    logger.info(
-        "Required streak: %d",
-        MIN_STREAK,
-    )
+
     logger.info(
         "Polling interval: %d seconds",
-        POLL_INTERVAL,
+        POLL_INTERVAL
     )
-    logger.info("=" * 65)
 
-    # --------------------------------------------------------
-    # CONNECT
-    # --------------------------------------------------------
+    # Initial connection.
+    while not connect_iq_option():
 
-    if not connect_iq_option():
-
-        logger.error(
-            "Unable to establish IQ Option connection."
+        logger.warning(
+            "Retrying IQ Option connection in %d seconds...",
+            RECONNECT_DELAY
         )
 
-        return
+        time.sleep(RECONNECT_DELAY)
 
-    # --------------------------------------------------------
-    # REFRESH OTC ASSET IDS
-    # --------------------------------------------------------
+    # Initial active-ID discovery.
+    while not refresh_otc_mappings():
 
-    if not refresh_otc_asset_mappings():
-
-        logger.error(
-            "Could not obtain all required OTC asset IDs."
+        logger.warning(
+            "Retrying OTC mapping discovery..."
         )
 
-        logger.error(
-            "The bot will not start with incomplete mappings."
-        )
+        time.sleep(RECONNECT_DELAY)
 
-        return
+    logger.info(
+        "OTC scanner successfully initialized."
+    )
 
-    # --------------------------------------------------------
-    # VERIFY
-    # --------------------------------------------------------
-
-    if not verify_required_assets():
-
-        logger.error(
-            "Required OTC assets are missing."
-        )
-
-        return
-
-    # --------------------------------------------------------
-    # START SCANNER
-    # --------------------------------------------------------
-
-    logger.info("")
-    logger.info("=" * 65)
-    logger.info("OTC SCANNER STARTED")
-    logger.info("=" * 65)
-
-    send_telegram(
-        "🤖 <b>OTC Scanner Started</b>\n\n"
-        "Monitoring 8 IQ Option OTC pairs.\n"
-        "Timeframe: 1 minute\n"
-        "Strategy: 7-candle reversal\n"
-        "Mode: SIGNAL ONLY"
+    logger.info(
+        "Scanner started at %s",
+        get_wat_time()
     )
 
     while True:
 
         try:
 
-            # ------------------------------------------------
-            # CONNECTION CHECK
-            # ------------------------------------------------
+            if not ensure_connection():
+                continue
 
-            if not connection_alive():
+            # Periodically refresh OTC active IDs.
+            if (
+                time.time() - last_mapping_refresh
+                >= MAPPING_REFRESH_INTERVAL
+            ):
 
-                logger.warning(
-                    "IQ Option connection lost."
-                )
+                refresh_otc_mappings()
 
-                logger.info(
-                    "Reconnecting..."
-                )
-
-                connect_iq_option()
-
-                # Refresh IDs after reconnect because the
-                # websocket/session may have changed.
-                refresh_otc_asset_mappings()
-
-                if not verify_required_assets():
-
-                    logger.warning(
-                        "Asset mapping incomplete after reconnect."
-                    )
-
-                    time.sleep(
-                        RECONNECT_DELAY
-                    )
-
-                    continue
-
-            # ------------------------------------------------
-            # SCAN
-            # ------------------------------------------------
-
-            cycle_start = time.time()
-
-            logger.info("")
-            logger.info(
-                "========== SCAN CYCLE =========="
-            )
-
-            scan_all_pairs()
-
-            elapsed = time.time() - cycle_start
+            # Scan all available OTC pairs.
+            scan_all_otc_pairs()
 
             logger.info(
-                "Scan completed in %.2f seconds.",
-                elapsed,
+                "Scan completed. Next scan in %d seconds.",
+                POLL_INTERVAL
             )
 
-            # ------------------------------------------------
-            # WAIT
-            # ------------------------------------------------
-
-            sleep_time = max(
-                1,
-                POLL_INTERVAL - elapsed,
-            )
-
-            logger.info(
-                "Next scan in %d seconds...",
-                sleep_time,
-            )
-
-            time.sleep(
-                sleep_time
-            )
+            time.sleep(POLL_INTERVAL)
 
         except KeyboardInterrupt:
 
-            logger.info("")
-            logger.info(
-                "Bot stopped by user."
+            logger.warning(
+                "Scanner stopped by user."
             )
 
             break
@@ -1039,13 +877,15 @@ def run_bot():
         except Exception as exc:
 
             logger.exception(
-                "Main loop error: %s",
-                exc,
+                "Unexpected scanner error: %s",
+                exc
             )
 
-            time.sleep(
-                RECONNECT_DELAY
-            )
+            time.sleep(RECONNECT_DELAY)
+
+    logger.info(
+        "FIREFLY OTC SCANNER TERMINATED."
+    )
 
 
 # ============================================================
@@ -1056,18 +896,19 @@ if __name__ == "__main__":
 
     try:
 
-        run_bot()
+        start_scanner()
 
     except KeyboardInterrupt:
 
-        print(
-            "\nBot stopped."
+        logger.warning(
+            "Application interrupted."
         )
 
     except Exception as exc:
 
         logger.exception(
-            "Fatal error: %s",
-            exc,
+            "Fatal application error: %s",
+            exc
         )
 
+        sys.exit(1)
